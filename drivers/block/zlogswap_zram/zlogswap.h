@@ -106,6 +106,7 @@ struct zlogswap {
 	int nr_objs;
 	int nr_exts;
 	int nr_mcgs;
+	struct list_head owners; /* memcg associations, protected by owner lock */
 	u64 gen; /* bumped on every bind; invalidates stale per-memcg state */
 
 	unsigned long *bitmap;
@@ -120,10 +121,11 @@ struct zlogswap {
 
 	atomic_t stored_exts;
 	atomic_t *ext_stored_pages;
+	/* Identity token, not a reference: busy I/O pins its original memcg. */
+	struct mem_cgroup **extent_owners;
 	/* Order: slot (if held) -> extent_lock -> list head -> node. */
 	spinlock_t extent_lock;
 
-	spinlock_t *zlogswap_memcg_init_lock; // lock for zlgoswap_memcg alloc and init
 };
 
 struct zram;
@@ -131,6 +133,7 @@ struct zram;
 /*
  * Extent lifecycle only: no I/O, slot updates or rmap movement.
  * Caller keeps the backend, owner memcg, ID mapping and extension alive.
+ * NULL memcg denotes an orphan extent (owner ID 0); allocation requires an owner.
  * Use these APIs for ALL extent bitmap/priv/count changes.
  *
  * alloc/get return ext_id with exclusive ownership (priv=0).
@@ -152,6 +155,7 @@ int zlogswap_free_extent(struct zram *zram, struct mem_cgroup *memcg, int ext_id
 int zlogswap_extent_add_obj(struct zram *zram, struct mem_cgroup *memcg, int ext_id);
 int zlogswap_extent_del_obj(struct zram *zram, struct mem_cgroup *memcg, int ext_id);
 
+void zlogswap_detach_memcgs(struct zram *zram);
 extern void zlogswap_unbind(struct zram *zram);
 int zlogswap_init_completion_wq(void);
 void zlogswap_destroy_completion_wq(void);
@@ -171,6 +175,7 @@ extern ssize_t zlogswap_flush_pid_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len);
 
 struct mem_cgroup_zlogswap {
+	struct list_head backend_node;
 	u16 mcg_id;
 	u64 gen; /* zlogswap->gen this owner was initialized for */
 	struct zram *zram;
@@ -183,6 +188,8 @@ struct mem_cgroup_zlogswap {
 	atomic64_t zlogswap_stored_size;
 	atomic64_t zlogswap_page_cnt;
 
+	spinlock_t zram_init_lock;
+	bool dying; /* ID removal permanently prevents reattachment. */
 	struct mutex swap_lock;
 	bool initialized;
 };

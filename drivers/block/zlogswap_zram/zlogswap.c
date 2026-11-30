@@ -12,6 +12,8 @@
 #include "zlogswap.h"
 #include "zram_drv.h"
 
+static DEFINE_SPINLOCK(zlogswap_owner_lock);
+
 static atomic64_t zlogswap_generation = ATOMIC64_INIT(1);
 
 // low-level linked-list API
@@ -419,12 +421,16 @@ static int extent_args(struct zram *zram, struct mem_cgroup *memcg,
 	struct mem_cgroup_zlogswap *owner;
 	struct zlogswap *zs;
 
-	if (!zram || !memcg)
+	if (!zram)
 		return -EINVAL;
 	zs = zram->zlogswap;
 	if (!zs || !zs->bitmap || !zs->ext_table || !zs->obj_table ||
-	    !zs->ext_stored_pages)
+	    !zs->ext_stored_pages || !zs->extent_owners)
 		return -ENODEV;
+	if (!memcg) {
+		*out = zs;
+		return 0;
+	}
 	if (!memcg->id.id || memcg->id.id >= zs->nr_mcgs)
 		return -EINVAL;
 	if (zs->nr_objs <= 0 || zs->nr_exts <= 0 ||
@@ -434,6 +440,8 @@ static int extent_args(struct zram *zram, struct mem_cgroup *memcg,
 	owner = (struct mem_cgroup_zlogswap *)
 		READ_ONCE(memcg->android_oem_data1[0]);
 	if (!owner || !smp_load_acquire(&owner->initialized))
+		return -ENOENT;
+	if (READ_ONCE(owner->dying))
 		return -ENOENT;
 	if (owner->zram != zram)
 		return -EXDEV;
@@ -450,8 +458,10 @@ static int extent_check_locked(struct zlogswap *zs, struct mem_cgroup *memcg,
 		return -EINVAL;
 	if (!test_bit(ext_id, zs->bitmap))
 		return -ENOENT;
+	if (READ_ONCE(zs->extent_owners[ext_id]) != memcg)
+		return -EBUSY;
 	if (zlogswap_list_get_mcgid(ext_idx(zs, ext_id), zs->ext_table) !=
-	    memcg->id.id)
+	    (memcg ? memcg->id.id : 0))
 		return -EXDEV;
 	return 0;
 }
@@ -469,6 +479,7 @@ static int extent_free_locked(struct zlogswap *zs, int ext_id)
 	    !zlogswap_list_empty(idx, zs->obj_table))
 		return -EBUSY;
 	zlogswap_list_set_mcgid(idx, zs->ext_table, 0);
+	WRITE_ONCE(zs->extent_owners[ext_id], NULL);
 	atomic_dec(&zs->stored_exts);
 	clear_bit(ext_id, zs->bitmap);
 	return 0;
@@ -477,12 +488,23 @@ static int extent_free_locked(struct zlogswap *zs, int ext_id)
 int zlogswap_alloc_extent(struct zram *zram, struct mem_cgroup *memcg)
 {
 	struct zlogswap *zs;
+	struct mem_cgroup_zlogswap *owner = memcg ? MEMCGRP_ITEM_DATA(memcg) : NULL;
 	unsigned long flags, bit;
 	int ret = extent_args(zram, memcg, &zs);
 	int start;
 
 	if (ret)
 		return ret;
+	if (!memcg)
+		return -EINVAL;
+	if (owner) {
+		spin_lock(&owner->zram_init_lock);
+		ret = extent_args(zram, memcg, &zs);
+		if (ret) {
+			spin_unlock(&owner->zram_init_lock);
+			return ret;
+		}
+	}
 	spin_lock_irqsave(&zs->extent_lock, flags);
 	start = atomic_read(&zs->last_alloc_bit);
 	bit = find_next_zero_bit(zs->bitmap, zs->nr_exts, start);
@@ -498,23 +520,35 @@ int zlogswap_alloc_extent(struct zram *zram, struct mem_cgroup *memcg)
 	zlogswap_list_init(ext_idx(zs, bit), zs->obj_table);
 	zlogswap_list_set_mcgid(ext_idx(zs, bit), zs->ext_table,
 				memcg->id.id);
+	WRITE_ONCE(zs->extent_owners[bit], memcg);
 	atomic_set(&zs->ext_stored_pages[bit], 0);
 	atomic_inc(&zs->stored_exts);
 	atomic_set(&zs->last_alloc_bit, bit + 1 == zs->nr_exts ? 0 : bit + 1);
 	ret = bit;
 out:
 	spin_unlock_irqrestore(&zs->extent_lock, flags);
+	if (owner)
+		spin_unlock(&owner->zram_init_lock);
 	return ret;
 }
 
 int zlogswap_get_extent(struct zram *zram, struct mem_cgroup *memcg, int ext_id)
 {
 	struct zlogswap *zs;
+	struct mem_cgroup_zlogswap *owner = memcg ? MEMCGRP_ITEM_DATA(memcg) : NULL;
 	unsigned long flags;
 	int ret = extent_args(zram, memcg, &zs);
 
 	if (ret)
 		return ret;
+	if (owner) {
+		spin_lock(&owner->zram_init_lock);
+		ret = extent_args(zram, memcg, &zs);
+		if (ret) {
+			spin_unlock(&owner->zram_init_lock);
+			return ret;
+		}
+	}
 	spin_lock_irqsave(&zs->extent_lock, flags);
 	ret = extent_check_locked(zs, memcg, ext_id);
 	if (ret)
@@ -523,22 +557,68 @@ int zlogswap_get_extent(struct zram *zram, struct mem_cgroup *memcg, int ext_id)
 		ret = -EBUSY;
 		goto out;
 	}
-	zlogswap_list_del(ext_idx(zs, ext_id), mcg_idx(zs, memcg->id.id),
-			  zs->ext_table);
+	if (memcg)
+		zlogswap_list_del(ext_idx(zs, ext_id), mcg_idx(zs, memcg->id.id),
+				  zs->ext_table);
 	ret = ext_id;
 out:
 	spin_unlock_irqrestore(&zs->extent_lock, flags);
+	if (owner)
+		spin_unlock(&owner->zram_init_lock);
 	return ret;
+}
+
+/* Owned extents cannot gain rmap members. Keep mappings for later read/free. */
+static void zlogswap_orphan_extent(struct zram *zram, int ext_id)
+{
+	struct zlogswap *zs = zram->zlogswap;
+	u32 indices[128], node;
+	unsigned long flags;
+	u32 nr = 0, i;
+
+	zlogswap_lock_list(ext_idx(zs, ext_id), zs->obj_table);
+	zlogswap_list_for_each_entry(node, ext_idx(zs, ext_id), zs->obj_table) {
+		if (WARN_ON_ONCE(nr == ARRAY_SIZE(indices) || node >= zs->nr_objs))
+			break;
+		indices[nr++] = node;
+	}
+	zlogswap_unlock_list(ext_idx(zs, ext_id), zs->obj_table);
+	for (i = 0; i < nr; i++) {
+		node = indices[i];
+		zram_slot_lock(zram, node);
+		if (zram_test_flag(zram, node, ZRAM_ZLOGSWAP_FLUSHED) &&
+		    zram_get_handle(zram, node) >> EXTENT_SHIFT == ext_id)
+			zram_set_memcg(zram, node, 0);
+		zram_slot_unlock(zram, node);
+	}
+	spin_lock_irqsave(&zs->extent_lock, flags);
+	WRITE_ONCE(zs->extent_owners[ext_id], NULL);
+	zlogswap_list_set_mcgid(ext_idx(zs, ext_id), zs->ext_table, 0);
+	spin_unlock_irqrestore(&zs->extent_lock, flags);
 }
 
 int zlogswap_put_extent(struct zram *zram, struct mem_cgroup *memcg, int ext_id)
 {
 	struct zlogswap *zs;
 	unsigned long flags;
-	int ret = extent_args(zram, memcg, &zs);
+	struct mem_cgroup_zlogswap *owner = memcg ? MEMCGRP_ITEM_DATA(memcg) : NULL;
+	int ret;
+
+	if (owner && READ_ONCE(owner->dying)) {
+		zlogswap_orphan_extent(zram, ext_id);
+		memcg = NULL;
+	}
+	ret = extent_args(zram, NULL, &zs);
 
 	if (ret)
 		return ret;
+	if (owner)
+		spin_lock(&owner->zram_init_lock);
+	if (owner && owner->dying && memcg) {
+		spin_unlock(&owner->zram_init_lock);
+		zlogswap_orphan_extent(zram, ext_id);
+		return zlogswap_put_extent(zram, NULL, ext_id);
+	}
 	spin_lock_irqsave(&zs->extent_lock, flags);
 	ret = extent_check_locked(zs, memcg, ext_id);
 	if (ret)
@@ -551,12 +631,15 @@ int zlogswap_put_extent(struct zram *zram, struct mem_cgroup *memcg, int ext_id)
 		ret = extent_free_locked(zs, ext_id);
 		goto out;
 	}
-	zlogswap_list_add(ext_idx(zs, ext_id), mcg_idx(zs, memcg->id.id),
-			  zs->ext_table);
+	if (memcg)
+		zlogswap_list_add(ext_idx(zs, ext_id), mcg_idx(zs, memcg->id.id),
+				  zs->ext_table);
 	zlogswap_list_set_priv(ext_idx(zs, ext_id), zs->ext_table);
 	ret = 0;
 out:
 	spin_unlock_irqrestore(&zs->extent_lock, flags);
+	if (owner)
+		spin_unlock(&owner->zram_init_lock);
 	return ret;
 }
 
@@ -600,13 +683,23 @@ int zlogswap_extent_del_obj(struct zram *zram, struct mem_cgroup *memcg, int ext
 {
 	struct zlogswap *zs;
 	unsigned long flags;
-	int ret = extent_args(zram, memcg, &zs);
+	int ret = extent_args(zram, NULL, &zs);
 	int idx;
+	u16 owner_id;
 
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&zs->extent_lock, flags);
-	ret = extent_check_locked(zs, memcg, ext_id);
+	if (ext_id < 0 || ext_id >= zs->nr_exts) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!test_bit(ext_id, zs->bitmap)) {
+		ret = -ENOENT;
+		goto out;
+	}
+	/* Owner ID can be cleared while an object free is in progress. */
+	owner_id = zlogswap_list_get_mcgid(ext_idx(zs, ext_id), zs->ext_table);
 	if (ret)
 		goto out;
 	if (atomic_read(&zs->ext_stored_pages[ext_id]) <= 0) {
@@ -626,7 +719,8 @@ int zlogswap_extent_del_obj(struct zram *zram, struct mem_cgroup *memcg, int ext
 		goto out;
 	}
 	zlogswap_list_clear_priv(idx, zs->ext_table);
-	zlogswap_list_del(idx, mcg_idx(zs, memcg->id.id), zs->ext_table);
+	if (owner_id)
+		zlogswap_list_del(idx, mcg_idx(zs, owner_id), zs->ext_table);
 	ret = extent_free_locked(zs, ext_id);
 out:
 	spin_unlock_irqrestore(&zs->extent_lock, flags);
@@ -791,10 +885,10 @@ static void free_ext_list_table(struct zlogswap *zlogswap)
 		return;
 	}
 
-	if (zlogswap->ext)
-		vfree(zlogswap->ext);
-
+	vfree(zlogswap->ext);
+	zlogswap->ext = NULL;
 	kfree(zlogswap->ext_table);
+	zlogswap->ext_table = NULL;
 }
 
 static int init_ext_list_table(struct zlogswap *zlogswap)
@@ -822,6 +916,24 @@ err_out:
 	return -ENOMEM;
 }
 
+void zlogswap_detach_memcgs(struct zram *zram)
+{
+    struct zlogswap *zlogswap = zram->zlogswap;
+    struct mem_cgroup_zlogswap *owner, *tmp;
+    unsigned long flags;
+
+    if (!zlogswap)
+        return;
+    spin_lock_irqsave(&zlogswap_owner_lock, flags);
+    list_for_each_entry_safe(owner, tmp, &zlogswap->owners, backend_node) {
+        list_del_init(&owner->backend_node);
+        WRITE_ONCE(owner->zram, NULL);
+        smp_store_release(&owner->initialized, false);
+    }
+    spin_unlock_irqrestore(&zlogswap_owner_lock, flags);
+    synchronize_rcu();
+}
+
 static void free_zlogswap(struct zram *zram)
 {
     struct zlogswap *zlogswap = zram->zlogswap;
@@ -829,11 +941,12 @@ static void free_zlogswap(struct zram *zram)
         log_warn("zram->zlogswap is null, no need to free\n");
         return;
     }
+    zlogswap_detach_memcgs(zram);
     vfree(zlogswap->bitmap);
+    vfree(zlogswap->extent_owners);
     vfree(zlogswap->ext_stored_pages);
     free_obj_list_table(zlogswap);
     free_ext_list_table(zlogswap);
-    vfree(zlogswap->zlogswap_memcg_init_lock);
     vfree(zlogswap);
     zram->zlogswap = NULL;
 }
@@ -842,7 +955,6 @@ static int alloc_zlogswap(struct zram *zram)
 {
     // The caller guarantees that zram->zlogswap_backing_dev/zlogswap_bdev is not NULL
     int err;
-    int i;
     struct zlogswap *zlogswap = NULL;
 
     if (!zram->disksize) {
@@ -860,6 +972,7 @@ static int alloc_zlogswap(struct zram *zram)
 
     zram->zlogswap = zlogswap;
     spin_lock_init(&zlogswap->extent_lock);
+    INIT_LIST_HEAD(&zlogswap->owners);
 
     zlogswap->size = (unsigned long)(i_size_read(zram->zlogswap_backing_dev->f_mapping->host) >> PAGE_SHIFT << PAGE_SHIFT);
     zlogswap->nr_objs = zram->disksize >> PAGE_SHIFT;
@@ -870,6 +983,11 @@ static int alloc_zlogswap(struct zram *zram)
     zlogswap->bitmap = vzalloc(BITS_TO_LONGS(zlogswap->nr_exts) * sizeof(long));
     if (!zlogswap->bitmap) {
         log_err("failed to alloc zlogswap->bitmap!\n");
+        err = -ENOMEM;
+        goto err_out;
+    }
+    zlogswap->extent_owners = vzalloc(sizeof(*zlogswap->extent_owners) * zlogswap->nr_exts);
+    if (!zlogswap->extent_owners) {
         err = -ENOMEM;
         goto err_out;
     }
@@ -889,16 +1007,6 @@ static int alloc_zlogswap(struct zram *zram)
         err = -ENOMEM;
         goto err_out;
     }
-    zlogswap->zlogswap_memcg_init_lock = vzalloc(sizeof(spinlock_t) * (zlogswap->nr_mcgs));
-    if (!zlogswap->zlogswap_memcg_init_lock) {
-        log_err("failed to alloc zlogswap->zlogswap_memcg_init_lock!\n");
-        err = -ENOMEM;
-        goto err_out;
-    }
-    for (i = 0; i < zlogswap->nr_mcgs; i++) {
-        spin_lock_init(&zlogswap->zlogswap_memcg_init_lock[i]);
-    }
-
 	atomic_set(&global_settings.zlogswap_initialized, 1);
     log_info("success to initialize zlogswap!\n");
     log_info("zlogswap size: %lu(Bytes), nr_obs: %d, nr_exts: %d, nr_mcgs: %d",
@@ -1062,18 +1170,20 @@ void zlogswap_untrack(struct zram *zram, u32 index)
 	if (!zs || index >= zs->nr_objs)
 		return;
 	mcg = slot_owner(zram, index);
-	if (!mcg)
-		return;
-	owner = MEMCGRP_ITEM_DATA(mcg);
+	owner = mcg ? MEMCGRP_ITEM_DATA(mcg) : NULL;
 	size = zram_get_obj_size(zram, index);
 	if (zram_test_flag(zram, index, ZRAM_ZLOGSWAP_FLUSHED)) {
 		entry = zram_get_handle(zram, index);
 		ext_id = entry >> EXTENT_SHIFT;
 		zlogswap_list_del(index, ext_idx(zs, ext_id), zs->obj_table);
-		atomic64_sub(size, &owner->zlogswap_stored_size);
-		atomic64_dec(&owner->zlogswap_page_cnt);
+		/* Busy extents may outlive their original numeric memcg ID. */
+		if (owner && READ_ONCE(zs->extent_owners[ext_id]) == mcg &&
+		    owner->zram == zram && owner->gen == zs->gen) {
+			atomic64_sub(size, &owner->zlogswap_stored_size);
+			atomic64_dec(&owner->zlogswap_page_cnt);
+		}
 		WARN_ON_ONCE(zlogswap_extent_del_obj(zram, mcg, ext_id));
-	} else {
+	} else if (owner) {
 		zlogswap_list_del(index, mcg_idx(zs, mcg->id.id), zs->obj_table);
 		atomic64_sub(size, &owner->zram_stored_size);
 		atomic64_dec(&owner->zram_page_cnt);
@@ -1142,7 +1252,8 @@ static void zlogswap_flush_complete_work(struct work_struct *work)
 		u32 index = objs[i].index;
 
 		zram_slot_lock(zram, index);
-		if (!ret && zram_test_flag(zram, index, ZRAM_ZLOGSWAP_FLUSH_VALID)) {
+		spin_lock(&owner->zram_init_lock);
+		if (!owner->dying && !ret && zram_test_flag(zram, index, ZRAM_ZLOGSWAP_FLUSH_VALID)) {
 			unsigned long handle = zram_get_handle(zram, index);
 
 			/* Cancellation bit guarantees this is the copied slot incarnation. */
@@ -1162,6 +1273,7 @@ static void zlogswap_flush_complete_work(struct work_struct *work)
 		}
 		zram_clear_flag(zram, index, ZRAM_ZLOGSWAP_FLUSH_VALID);
 		zram_clear_flag(zram, index, ZRAM_ZLOGSWAP_UNDER_FLUSH);
+		spin_unlock(&owner->zram_init_lock);
 		zram_slot_unlock(zram, index);
 	}
 	if (ext_id >= 0) {
@@ -1264,10 +1376,17 @@ static int zlogswap_snapshot_lru(struct zram *zram,
 			return -ENOMEM;
 		nr = 0;
 		overflow = false;
+		spin_lock(&owner->zram_init_lock);
+		if (owner->dying) {
+			spin_unlock(&owner->zram_init_lock);
+			kvfree(snapshot);
+			return -ENOENT;
+		}
 		zlogswap_lock_list(head, zs->obj_table);
 		zlogswap_list_for_each_entry_reverse(index, head, zs->obj_table) {
 			if (index >= zs->nr_objs) {
-				zlogswap_unlock_list(head, zs->obj_table);
+					zlogswap_unlock_list(head, zs->obj_table);
+				spin_unlock(&owner->zram_init_lock);
 				kvfree(snapshot);
 				return -EIO;
 			}
@@ -1278,6 +1397,7 @@ static int zlogswap_snapshot_lru(struct zram *zram,
 			snapshot[nr++] = index;
 		}
 		zlogswap_unlock_list(head, zs->obj_table);
+		spin_unlock(&owner->zram_init_lock);
 		if (!overflow) {
 			*indices = snapshot;
 			*count = nr;
@@ -1352,6 +1472,10 @@ retry_slot:
 			zram_slot_unlock(zram, index);
 			goto next;
 		}
+		if (READ_ONCE(owner->dying)) {
+			zram_slot_unlock(zram, index);
+			break;
+		}
 		size = zram_get_obj_size(zram, index);
 		if (!size || size > PAGE_SIZE) {
 			zram_slot_unlock(zram, index);
@@ -1412,7 +1536,7 @@ static int zlogswap_restore_owned_extent(struct zram *zram,
 	int ret, finish;
 	void *buffer, *dst;
 
-	owner = MEMCGRP_ITEM_DATA(memcg);
+	owner = memcg ? MEMCGRP_ITEM_DATA(memcg) : NULL;
 	buffer = (void *)__get_free_pages(GFP_NOIO, get_order(EXTENT_SIZE));
 	if (!buffer) {
 		ret = -ENOMEM;
@@ -1468,11 +1592,19 @@ static int zlogswap_restore_owned_extent(struct zram *zram,
 		WARN_ON_ONCE(zlogswap_extent_del_obj(zram, memcg, ext_id));
 		zram_set_handle(zram, i, handle);
 		zram_clear_flag(zram, i, ZRAM_ZLOGSWAP_FLUSHED);
-		zlogswap_list_add(i, mcg_idx(zs, memcg->id.id), zs->obj_table);
-		atomic64_sub(size, &owner->zlogswap_stored_size);
-		atomic64_dec(&owner->zlogswap_page_cnt);
-		atomic64_add(size, &owner->zram_stored_size);
-		atomic64_inc(&owner->zram_page_cnt);
+		if (owner)
+			spin_lock(&owner->zram_init_lock);
+		if (owner && !owner->dying) {
+			zlogswap_list_add(i, mcg_idx(zs, memcg->id.id), zs->obj_table);
+			atomic64_sub(size, &owner->zlogswap_stored_size);
+			atomic64_dec(&owner->zlogswap_page_cnt);
+			atomic64_add(size, &owner->zram_stored_size);
+			atomic64_inc(&owner->zram_page_cnt);
+		}
+		else
+			zram_set_memcg(zram, i, 0);
+		if (owner)
+			spin_unlock(&owner->zram_init_lock);
 		__this_cpu_add(zram->pcp_stats->items[COMPRESSED_SIZE], size);
 		if (promoted)
 			*promoted += size;
@@ -1490,29 +1622,52 @@ finish:
 int zlogswap_read_extent(struct zram *zram, u32 index)
 {
 	struct mem_cgroup *memcg;
+	struct mem_cgroup_zlogswap *owner;
 	int ext_id, ret;
 
 retry:
+	rcu_read_lock();
 	zram_slot_lock(zram, index);
 	if (!zram_test_flag(zram, index, ZRAM_ZLOGSWAP_FLUSHED)) {
 		zram_slot_unlock(zram, index);
+		rcu_read_unlock();
 		return 0;
 	}
 	memcg = slot_owner(zram, index);
-	if (!memcg) {
+	if (memcg && !mem_cgroup_tryget(memcg)) {
 		zram_slot_unlock(zram, index);
-		return -ENOENT;
+		rcu_read_unlock();
+		usleep_range(100, 200);
+		goto retry;
+	}
+	zram_slot_unlock(zram, index);
+	rcu_read_unlock();
+	owner = memcg ? MEMCGRP_ITEM_DATA(memcg) : NULL;
+	if (owner)
+		mutex_lock(&owner->swap_lock);
+	zram_slot_lock(zram, index);
+	if (!zram_test_flag(zram, index, ZRAM_ZLOGSWAP_FLUSHED) ||
+	    slot_owner(zram, index) != memcg) {
+		zram_slot_unlock(zram, index);
+		if (owner)
+			mutex_unlock(&owner->swap_lock);
+		if (memcg)
+			mem_cgroup_put(memcg);
+		goto retry;
 	}
 	ext_id = zram_get_handle(zram, index) >> EXTENT_SHIFT;
 	ret = zlogswap_get_extent(zram, memcg, ext_id);
 	zram_slot_unlock(zram, index);
-	if (ret == -EBUSY) {
+	if (ret >= 0)
+		ret = zlogswap_restore_owned_extent(zram, memcg, ext_id, NULL);
+	if (owner)
+		mutex_unlock(&owner->swap_lock);
+	if (memcg)
+		mem_cgroup_put(memcg);
+	if (ret == -EBUSY || (!memcg && ret == -EXDEV)) {
 		usleep_range(100, 200);
 		goto retry;
 	}
-	if (ret < 0)
-		return ret;
-	ret = zlogswap_restore_owned_extent(zram, memcg, ext_id, NULL);
 	/* Unrelated objects may fail after the requested slot was restored. */
 	zram_slot_lock(zram, index);
 	if (ret && !zram_test_flag(zram, index, ZRAM_ZLOGSWAP_FLUSHED))
@@ -1523,14 +1678,20 @@ retry:
 
 /* Claim one available extent atomically with respect to get/put/delete. */
 static int zlogswap_get_promote_extent(struct zram *zram,
-		struct mem_cgroup *memcg)
+		struct mem_cgroup *memcg, bool deinit)
 {
 	struct zlogswap *zs = zram->zlogswap;
-	int head = mcg_idx(zs, memcg->id.id);
+	struct mem_cgroup_zlogswap *owner = MEMCGRP_ITEM_DATA(memcg);
+	int head = mcg_idx(zs, owner->mcg_id);
 	unsigned long flags;
 	u32 node;
 	int ret = -ENOENT;
 
+	spin_lock(&owner->zram_init_lock);
+	if (owner->dying && !deinit) {
+		spin_unlock(&owner->zram_init_lock);
+		return -ESHUTDOWN;
+	}
 	spin_lock_irqsave(&zs->extent_lock, flags);
 	zlogswap_lock_list(head, zs->ext_table);
 	zlogswap_list_for_each_entry(node, head, zs->ext_table) {
@@ -1546,6 +1707,7 @@ static int zlogswap_get_promote_extent(struct zram *zram,
 	}
 	zlogswap_unlock_list(head, zs->ext_table);
 	spin_unlock_irqrestore(&zs->extent_lock, flags);
+	spin_unlock(&owner->zram_init_lock);
 	return ret;
 }
 
@@ -1566,8 +1728,11 @@ static int zlogswap_promote_memcg(struct zram *zram, struct mem_cgroup *memcg)
 		goto out;
 	owner = MEMCGRP_ITEM_DATA(memcg);
 	mutex_lock(&owner->swap_lock);
+	ret = extent_args(zram, memcg, &zs);
+	if (ret)
+		goto unlock;
 	for (;;) {
-		ext_id = zlogswap_get_promote_extent(zram, memcg);
+		ext_id = zlogswap_get_promote_extent(zram, memcg, false);
 		if (ext_id == -ENOENT) {
 			/* Fault readers temporarily remove their owned extents. */
 			if (atomic64_read(&owner->zlogswap_page_cnt)) {
@@ -1586,6 +1751,7 @@ static int zlogswap_promote_memcg(struct zram *zram, struct mem_cgroup *memcg)
 			break;
 		cond_resched();
 	}
+unlock:
 	mutex_unlock(&owner->swap_lock);
 	log_info("memcg %u promote restored=%lu ret=%d", memcg->id.id, promoted, ret);
 out:
@@ -1613,6 +1779,7 @@ int zlogswap_force_reclaim(struct zram *zram, struct mem_cgroup *memcg)
 	}
 	mutex_lock(&owner->swap_lock);
 	require_size = atomic64_read(&owner->zram_stored_size);
+	/* Reclaim validates owner initialization again after swap_lock. */
 	ret = zlogswap_permemcg_reclaim(memcg, require_size, &reclaimed);
 	mutex_unlock(&owner->swap_lock);
 	log_info("memcg %u reclaim target=%lu committed=%lu ret=%d\n",
@@ -1735,11 +1902,15 @@ static int init_mem_cgroup_zlogswap(struct zram *zram, struct mem_cgroup *memcg)
 	if (!id || id >= zram->zlogswap->nr_mcgs)
 		return -EINVAL;
 
+	spin_lock(&zlogswap_owner_lock);
+	if (!list_empty(&owner->backend_node))
+		list_del_init(&owner->backend_node);
+	list_add(&owner->backend_node, &zram->zlogswap->owners);
 	owner->zram = zram;
+	spin_unlock(&zlogswap_owner_lock);
 	owner->memcg = memcg;
 	owner->mcg_id = id;
 	owner->gen = zram->zlogswap->gen;
-	mutex_init(&owner->swap_lock);
 	atomic64_set(&owner->zram_stored_size, 0);
 	atomic64_set(&owner->zram_page_cnt, 0);
 	atomic64_set(&owner->zlogswap_stored_size, 0);
@@ -1752,57 +1923,59 @@ static int init_mem_cgroup_zlogswap(struct zram *zram, struct mem_cgroup *memcg)
 	return 0;
 }
 
+static struct mem_cgroup_zlogswap *zlogswap_alloc_memcg(struct mem_cgroup *memcg)
+{
+	struct mem_cgroup_zlogswap *owner;
+	u64 previous;
+
+	owner = (void *)READ_ONCE(memcg->android_oem_data1[0]);
+	if (owner)
+		return owner;
+	owner = kzalloc(sizeof(*owner), GFP_NOWAIT);
+	if (!owner)
+		return NULL;
+	owner->memcg = memcg;
+	INIT_LIST_HEAD(&owner->backend_node);
+	spin_lock_init(&owner->zram_init_lock);
+	mutex_init(&owner->swap_lock);
+	previous = atomic64_cmpxchg((atomic64_t *)&memcg->android_oem_data1[0],
+				  0, (u64)owner);
+	if (previous) {
+		kfree(owner);
+		owner = (void *)previous;
+	}
+	return owner;
+}
+
 struct mem_cgroup_zlogswap *get_memcg_zlogswap(struct zram *zram, struct mem_cgroup *memcg)
 {
 	struct mem_cgroup_zlogswap *owner;
-	struct zlogswap *zlogswap;
-	unsigned short id;
-	int ret;
+	struct zlogswap *zs;
+	int ret = 0;
 
-	if (!zram || !memcg)
+	if (!zram || !memcg || !memcg->id.id)
 		return NULL;
-
-	id = memcg->id.id;
-	zlogswap = zram->zlogswap;
-	if (!zlogswap || !id || id >= zlogswap->nr_mcgs)
+	zs = zram->zlogswap;
+	if (!zs || memcg->id.id >= zs->nr_mcgs)
 		return NULL;
-
-	owner = (struct mem_cgroup_zlogswap *)READ_ONCE(memcg->android_oem_data1[0]);
-	if (owner && smp_load_acquire(&owner->initialized) &&
-	    owner->zram == zram && owner->gen == zlogswap->gen)
-		return owner;
-
-	spin_lock(&zlogswap->zlogswap_memcg_init_lock[id]);
-	owner = (struct mem_cgroup_zlogswap *)READ_ONCE(memcg->android_oem_data1[0]);
-	if (owner && smp_load_acquire(&owner->initialized) &&
-	    owner->zram == zram && owner->gen == zlogswap->gen) {
-		spin_unlock(&zlogswap->zlogswap_memcg_init_lock[id]);
-		return owner;
-	}
-	if (!owner) {
-		owner = kzalloc(sizeof(*owner), GFP_NOWAIT);
-		if (!owner) {
-			log_err("failed to alloc memcg_zlogswap!\n");
-			spin_unlock(&zlogswap->zlogswap_memcg_init_lock[id]);
-			return NULL;
-		}
-		owner->memcg = memcg;
-		smp_store_release(&memcg->android_oem_data1[0], (u64)owner);
-	}
-
-	ret = init_mem_cgroup_zlogswap(zram, memcg);
-	if (ret) {
-		log_err("failed to init zlogswap_memcg! ret=%d id=%u\n", ret, id);
-		spin_unlock(&zlogswap->zlogswap_memcg_init_lock[id]);
+	owner = zlogswap_alloc_memcg(memcg);
+	if (!owner)
 		return NULL;
-	}
-	spin_unlock(&zlogswap->zlogswap_memcg_init_lock[id]);
-	return owner;
+	spin_lock(&owner->zram_init_lock);
+	if (owner->dying)
+		ret = -ENOENT;
+	else if (owner->initialized && owner->zram != zram)
+		ret = -EXDEV;
+	else if (!owner->initialized || owner->gen != zs->gen)
+		ret = init_mem_cgroup_zlogswap(zram, memcg);
+	spin_unlock(&owner->zram_init_lock);
+	return ret ? NULL : owner;
 }
 
 void zlogswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 {
 	struct zlogswap *zlogswap = zram->zlogswap;
+	struct mem_cgroup_zlogswap *owner;
 
 	if (!zlogswap) {
 		log_dbg("zlogswap has not been initialized.\n");
@@ -1816,131 +1989,76 @@ void zlogswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 	if (!memcg || !memcg->id.id)
 		return;
 
-	if (!get_memcg_zlogswap(zram, memcg)) {
+	owner = get_memcg_zlogswap(zram, memcg);
+	if (!owner) {
 		log_dbg("failed to get memcg_zlogswap!\n");
 		return;
 	}
 
-	zlogswap_zram_lru_add(zram, index, memcg);
+	spin_lock(&owner->zram_init_lock);
+	if (!owner->dying)
+		zlogswap_zram_lru_add(zram, index, memcg);
+	spin_unlock(&owner->zram_init_lock);
 }
 
-/* Called from android_vh_mem_cgroup_id_remove(), before the ID is removed. */
+/* Like hybridswap: detach RAM ownership, preserve disk rmap and live data. */
 static void zlogswap_memcg_deinit(struct mem_cgroup *memcg)
 {
 	struct mem_cgroup_zlogswap *owner = MEMCGRP_ITEM_DATA(memcg);
 	struct zram *zram;
 	struct zlogswap *zs;
-	u32 head, index, *batch;
-	int nr, i;
+	u32 head, index;
+	int ext_id;
 
-	if (!owner || !owner->zram || !memcg->id.id)
+	if (!owner || !memcg->id.id)
 		return;
-
+	rcu_read_lock();
+	spin_lock(&owner->zram_init_lock);
+	owner->dying = true;
 	zram = owner->zram;
+	spin_unlock(&owner->zram_init_lock);
+	if (!zram) {
+		rcu_read_unlock();
+		return;
+	}
 	zs = zram->zlogswap;
-	if (!zs || memcg->id.id >= zs->nr_mcgs)
-		return;
-
+	if (!zs || owner->gen != zs->gen)
+		goto out;
 	head = mcg_idx(zs, memcg->id.id);
-	batch = kvmalloc_array(ZLOGSWAP_BATCH_OBJS, sizeof(*batch), GFP_NOIO);
-	if (!batch) {
-		log_err("deinit: failed to alloc batch\n");
-		return;
-	}
-
 	for (;;) {
-		nr = 0;
 		zlogswap_lock_list(head, zs->obj_table);
-		zlogswap_list_for_each_entry(index, head, zs->obj_table) {
-			if (nr >= ZLOGSWAP_BATCH_OBJS)
-				break;
-			batch[nr++] = index;
-		}
+		index = next_idx(head, zs->obj_table);
 		zlogswap_unlock_list(head, zs->obj_table);
-		if (!nr)
+		if (index == head)
 			break;
-		for (i = 0; i < nr; i++) {
-			index = batch[i];
-			if (index >= zs->nr_objs)
-				continue;
-			zram_slot_lock(zram, index);
-			if (zram_get_memcg(zram, index) == memcg) {
-				zlogswap_list_del(index, head, zs->obj_table);
-				zram_set_memcg(zram, index, 0);
-			}
-			zram_slot_unlock(zram, index);
+		if (WARN_ON_ONCE(index >= zs->nr_objs))
+			goto out;
+		zram_slot_lock(zram, index);
+		if (zram_get_memcg(zram, index) == memcg) {
+			zlogswap_list_del(index, head, zs->obj_table);
+			zram_set_memcg(zram, index, 0);
 		}
+		zram_slot_unlock(zram, index);
 	}
-	kvfree(batch);
-
-	/*
-	 * Flushed objects live in extents.  Their slots still carry this
-	 * memcg's id, so clear it and detach the extents from the memcg's
-	 * list; otherwise a recycled id would later resolve to another
-	 * memcg.  The extent itself is left allocated (hybridswap frees it
-	 * via put_extent(); that path needs the extent rmap to be empty).
-	 */
 	for (;;) {
-		u32 eidx;
-		bool found = false;
-
-		zlogswap_lock_list(head, zs->ext_table);
-		zlogswap_list_for_each_entry(eidx, head, zs->ext_table) {
-			found = true;
+		ext_id = zlogswap_get_promote_extent(zram, memcg, true);
+		if (ext_id == -ENOENT)
 			break;
-		}
-		zlogswap_unlock_list(head, zs->ext_table);
-		if (!found)
-			break;
-
-		for (;;) {
-			u32 oidx;
-			bool more = false;
-
-			zlogswap_lock_list(eidx, zs->obj_table);
-			zlogswap_list_for_each_entry(oidx, eidx, zs->obj_table) {
-				more = true;
-				break;
-			}
-			zlogswap_unlock_list(eidx, zs->obj_table);
-			if (!more)
-				break;
-
-			zram_slot_lock(zram, oidx);
-			zram_set_memcg(zram, oidx, 0);
-			zlogswap_list_del(oidx, eidx, zs->obj_table);
-			zram_slot_unlock(zram, oidx);
-		}
-
-		zlogswap_list_del(eidx, head, zs->ext_table);
-		zlogswap_list_set_mcgid(eidx, zs->ext_table, 0);
+		if (WARN_ON_ONCE(ext_id < 0))
+			goto out;
+		zlogswap_orphan_extent(zram, ext_id);
+		WARN_ON_ONCE(zlogswap_put_extent(zram, NULL, ext_id));
 	}
-
+out:
 	smp_store_release(&owner->initialized, false);
-	owner->zram = NULL;
-	log_dbg("deinit memcg %d done\n", memcg->id.id);
+	WRITE_ONCE(owner->zram, NULL);
+	rcu_read_unlock();
 }
 
 static void zlogswap_mem_cgroup_alloc_hook(void *data, struct mem_cgroup *memcg)
 {
-	struct mem_cgroup_zlogswap *owner;
-	u64 ret;
-
-	if (mem_cgroup_disabled() || !memcg)
-		return;
-	if (READ_ONCE(memcg->android_oem_data1[0]))
-		return;
-
-	owner = kzalloc(sizeof(*owner), GFP_NOWAIT);
-	if (!owner) {
-		log_err("alloc hook: failed to alloc memcg_zlogswap\n");
-		return;
-	}
-	owner->memcg = memcg;
-	ret = atomic64_cmpxchg((atomic64_t *)&memcg->android_oem_data1[0],
-			       0, (u64)owner);
-	if (ret)
-		kfree(owner);
+	if (memcg && !mem_cgroup_disabled() && !zlogswap_alloc_memcg(memcg))
+		log_err("alloc hook: failed to alloc memcg_zlogswap");
 }
 
 static void zlogswap_mem_cgroup_free_hook(void *data, struct mem_cgroup *memcg)
@@ -1950,6 +2068,9 @@ static void zlogswap_mem_cgroup_free_hook(void *data, struct mem_cgroup *memcg)
 
 	if (!owner)
 		return;
+	spin_lock(&zlogswap_owner_lock);
+	list_del_init(&owner->backend_node);
+	spin_unlock(&zlogswap_owner_lock);
 	WRITE_ONCE(memcg->android_oem_data1[0], 0ULL);
 	WARN_ON_ONCE(owner->zram);
 	kfree(owner);

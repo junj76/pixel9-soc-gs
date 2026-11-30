@@ -1171,12 +1171,26 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 	size_t num_pages = disksize >> PAGE_SHIFT;
 	size_t index;
 
-	/* Free all pages that are still in this zram device */
+	/*
+	 * Phase 1: retain owner associations while removing all slot/list links.
+	 * Slot locks serialize ID removal; RCU keeps looked-up memcgs alive.
+	 * Use a separate RCU section for each slot to bound grace-period delays.
+	 */
 	for (index = 0; index < num_pages; index++) {
+#ifdef ZLOGSWAP
+		rcu_read_lock();
+#endif
 		zram_slot_lock(zram, index);
 		zram_free_page(zram, index);
 		zram_slot_unlock(zram, index);
+#ifdef ZLOGSWAP
+		rcu_read_unlock();
+#endif
 	}
+#ifdef ZLOGSWAP
+	/* Phase 2: sever associations and drain callbacks before table teardown. */
+	zlogswap_detach_memcgs(zram);
+#endif
 
 	zs_destroy_pool(zram->mem_pool);
 	vfree(zram->table);
@@ -1690,7 +1704,7 @@ static void zram_reset_device(struct zram *zram)
 	set_capacity_and_notify(zram->disk, 0);
 	part_stat_set_all(zram->disk->part0, 0);
 
-	/* I/O operation under all of CPU are done so let's free */
+	/* Existing I/O is drained; meta_free performs two-phase memcg teardown. */
 	zram_meta_free(zram, zram->disksize);
 	zram->disksize = 0;
 	init_zram_stat(zram);
