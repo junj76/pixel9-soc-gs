@@ -49,6 +49,12 @@ static DEFINE_MUTEX(zram_index_mutex);
 static int zram_major;
 static const char *default_compressor = "lz4";
 
+#ifdef ZLOGSWAP
+/* Global MiB watermarks, configured through the block-device sysfs. */
+unsigned long zswapd_low_mb = 256;
+unsigned long zswapd_high_mb = 512;
+#endif
+
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
 
@@ -1844,6 +1850,8 @@ static DEVICE_ATTR_RW(writeback_limit);
 static DEVICE_ATTR_RW(writeback_limit_enable);
 #endif
 #ifdef ZLOGSWAP
+static DEVICE_ATTR_RW(zswapd_high_mb);
+static DEVICE_ATTR_RW(zswapd_low_mb);
 static DEVICE_ATTR_RW(zlogswap_loop_device);
 static DEVICE_ATTR_WO(zlogswap_flush_pid);
 static DEVICE_ATTR_WO(zlogswap_promote_pid);
@@ -1867,6 +1875,8 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_writeback_limit_enable.attr,
 #endif
 #ifdef ZLOGSWAP
+	&dev_attr_zswapd_high_mb.attr,
+	&dev_attr_zswapd_low_mb.attr,
 	&dev_attr_zlogswap_loop_device.attr,
 	&dev_attr_zlogswap_flush_pid.attr,
 	&dev_attr_zlogswap_promote_pid.attr,
@@ -2192,6 +2202,13 @@ static int __init zram_init(void)
 		unregister_meminfo(&zram_meminfo);
 		goto out_error;
 	}
+	ret = zswapd_start();
+	if (ret) {
+		pr_err("zlogswap: start zswapd failed: %d\n", ret);
+		zlogswap_unregister_hooks();
+		unregister_meminfo(&zram_meminfo);
+		goto out_error;
+	}
 #endif
 
 	return 0;
@@ -2208,6 +2225,7 @@ static void __exit zram_exit(void)
 {
 #ifdef ZLOGSWAP
 	zlogswap_unregister_hooks();
+	zswapd_stop();
 #endif
 	unregister_meminfo(&zram_meminfo);
 	destroy_devices();

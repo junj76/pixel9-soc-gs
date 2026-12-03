@@ -157,25 +157,48 @@ int zlogswap_extent_del_obj(struct zram *zram, struct mem_cgroup *memcg, int ext
 
 void zlogswap_detach_memcgs(struct zram *zram);
 extern void zlogswap_unbind(struct zram *zram);
+int zswapd_start(void);
+void zswapd_stop(void);
+void zswapd_try_wake(void);
+/* Global zswapd watermarks in MiB, shared by all zlogswap devices. */
+extern unsigned long zswapd_high_mb;
+extern unsigned long zswapd_low_mb;
+ssize_t zswapd_high_mb_show(struct device *dev,
+		struct device_attribute *attr, char *buf);
+ssize_t zswapd_high_mb_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count);
+ssize_t zswapd_low_mb_show(struct device *dev,
+		struct device_attribute *attr, char *buf);
+ssize_t zswapd_low_mb_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count);
 int zlogswap_init_completion_wq(void);
 void zlogswap_destroy_completion_wq(void);
 int zlogswap_register_hooks(void);
 void zlogswap_unregister_hooks(void);
 void zlogswap_untrack(struct zram *zram, u32 index);
 int zlogswap_read_extent(struct zram *zram, u32 index);
-extern void zlogswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg);
+void zlogswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg);
 
-extern ssize_t zlogswap_loop_device_store(struct device *dev,
+ssize_t zlogswap_loop_device_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len);
-extern ssize_t zlogswap_loop_device_show(struct device *dev,
+ssize_t zlogswap_loop_device_show(struct device *dev,
 		struct device_attribute *attr, char *buf);
-extern ssize_t zlogswap_promote_pid_store(struct device *dev,
+ssize_t zlogswap_promote_pid_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len);
-extern ssize_t zlogswap_flush_pid_store(struct device *dev,
+ssize_t zlogswap_flush_pid_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len);
+
+struct zlogswap_config {
+	struct workqueue_struct *flushing_complete_wq;
+	atomic_t zlogswap_initialized;
+	struct list_head memcg_list; /* Protected by zlogswap_memcg_lists_lock. */
+};
+extern struct zlogswap_config global_settings;
+struct mem_cgroup **zlogswap_snapshot_memcgs(size_t *nr);
 
 struct mem_cgroup_zlogswap {
 	struct list_head backend_node;
+	struct list_head memcg_node;
 	u16 mcg_id;
 	u64 gen; /* zlogswap->gen this owner was initialized for */
 	struct zram *zram;
