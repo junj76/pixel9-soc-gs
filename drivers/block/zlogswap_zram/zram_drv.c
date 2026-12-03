@@ -51,8 +51,8 @@ static const char *default_compressor = "lz4";
 
 #ifdef ZLOGSWAP
 /* Global MiB watermarks, configured through the block-device sysfs. */
-unsigned long zswapd_low_mb = 256;
-unsigned long zswapd_high_mb = 512;
+unsigned long zswapd_low_mb = 875;
+unsigned long zswapd_high_mb = 900;
 #endif
 
 /* Module params (documentation at end) */
