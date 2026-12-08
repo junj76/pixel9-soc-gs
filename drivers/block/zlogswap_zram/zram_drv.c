@@ -1853,6 +1853,7 @@ static DEVICE_ATTR_RW(writeback_limit_enable);
 static DEVICE_ATTR_RW(zswapd_high_mb);
 static DEVICE_ATTR_RW(zswapd_low_mb);
 static DEVICE_ATTR_RW(zlogswap_loop_device);
+static DEVICE_ATTR_RO(zlogswap_show);
 static DEVICE_ATTR_WO(zlogswap_flush_pid);
 static DEVICE_ATTR_WO(zlogswap_promote_pid);
 #endif
@@ -1878,6 +1879,7 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_zswapd_high_mb.attr,
 	&dev_attr_zswapd_low_mb.attr,
 	&dev_attr_zlogswap_loop_device.attr,
+	&dev_attr_zlogswap_show.attr,
 	&dev_attr_zlogswap_flush_pid.attr,
 	&dev_attr_zlogswap_promote_pid.attr,
 #endif
@@ -2159,7 +2161,7 @@ static int __init zram_init(void)
 	BUILD_BUG_ON(__NR_ZRAM_PAGEFLAGS > BITS_PER_LONG);
 
 #ifdef ZLOGSWAP
-	ret = zlogswap_init_completion_wq();
+	ret = zlogswap_init_workqueues();
 	if (ret)
 		return ret;
 #endif
@@ -2168,7 +2170,7 @@ static int __init zram_init(void)
 	if (ret) {
 		pr_err("Unable to register zram-control class\n");
 #ifdef ZLOGSWAP
-		zlogswap_destroy_completion_wq();
+		zlogswap_destroy_workqueues();
 #endif
 		return ret;
 	}
@@ -2179,7 +2181,7 @@ static int __init zram_init(void)
 		pr_err("Unable to get major number\n");
 		class_unregister(&zram_control_class);
 #ifdef ZLOGSWAP
-		zlogswap_destroy_completion_wq();
+		zlogswap_destroy_workqueues();
 #endif
 		return -EBUSY;
 	}
@@ -2198,13 +2200,13 @@ static int __init zram_init(void)
 #ifdef ZLOGSWAP
 	ret = zlogswap_register_hooks();
 	if (ret) {
-		pr_err("zlogswap: register memcg hooks failed: %d\n", ret);
+		log_err("register memcg hooks failed: %d\n", ret);
 		unregister_meminfo(&zram_meminfo);
 		goto out_error;
 	}
 	ret = zswapd_start();
 	if (ret) {
-		pr_err("zlogswap: start zswapd failed: %d\n", ret);
+		log_err("start zswapd failed: %d\n", ret);
 		zlogswap_unregister_hooks();
 		unregister_meminfo(&zram_meminfo);
 		goto out_error;
@@ -2216,7 +2218,7 @@ static int __init zram_init(void)
 out_error:
 	destroy_devices();
 #ifdef ZLOGSWAP
-	zlogswap_destroy_completion_wq();
+	zlogswap_destroy_workqueues();
 #endif
 	return ret;
 }
@@ -2224,13 +2226,13 @@ out_error:
 static void __exit zram_exit(void)
 {
 #ifdef ZLOGSWAP
-	zlogswap_unregister_hooks();
 	zswapd_stop();
+	zlogswap_unregister_hooks();
 #endif
 	unregister_meminfo(&zram_meminfo);
 	destroy_devices();
 #ifdef ZLOGSWAP
-	zlogswap_destroy_completion_wq();
+	zlogswap_destroy_workqueues();
 #endif
 }
 

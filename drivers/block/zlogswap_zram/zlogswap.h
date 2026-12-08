@@ -120,6 +120,11 @@ struct zlogswap {
 	struct zlogswap_list_head *rmap; // obj_table node for extent
 
 	atomic_t stored_exts;
+	atomic64_t disk_pages;
+	atomic64_t disk_payload_bytes;
+	atomic64_t flushed_pages_total;
+	atomic64_t restored_pages_total;
+	char backing_path[64];
 	atomic_t *ext_stored_pages;
 	/* Identity token, not a reference: busy I/O pins its original memcg. */
 	struct mem_cgroup **extent_owners;
@@ -160,6 +165,9 @@ extern void zlogswap_unbind(struct zram *zram);
 int zswapd_start(void);
 void zswapd_stop(void);
 void zswapd_try_wake(void);
+int zswapd_emit_status(char *buf, int at);
+ssize_t zlogswap_show_show(struct device *dev,
+			   struct device_attribute *attr, char *buf);
 /* Global zswapd watermarks in MiB, shared by all zlogswap devices. */
 extern unsigned long zswapd_high_mb;
 extern unsigned long zswapd_low_mb;
@@ -171,8 +179,8 @@ ssize_t zswapd_low_mb_show(struct device *dev,
 		struct device_attribute *attr, char *buf);
 ssize_t zswapd_low_mb_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count);
-int zlogswap_init_completion_wq(void);
-void zlogswap_destroy_completion_wq(void);
+int zlogswap_init_workqueues(void);
+void zlogswap_destroy_workqueues(void);
 int zlogswap_register_hooks(void);
 void zlogswap_unregister_hooks(void);
 void zlogswap_untrack(struct zram *zram, u32 index);
@@ -195,6 +203,8 @@ struct zlogswap_config {
 };
 extern struct zlogswap_config global_settings;
 struct mem_cgroup **zlogswap_snapshot_memcgs(size_t *nr);
+int zlogswap_flush_memcg(struct mem_cgroup *memcg, unsigned long budget_bytes,
+			unsigned long *written_bytes);
 
 struct mem_cgroup_zlogswap {
 	struct list_head backend_node;

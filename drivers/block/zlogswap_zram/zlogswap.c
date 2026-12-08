@@ -1,7 +1,9 @@
 #include <linux/blkdev.h>
 #include <linux/bitmap.h>
 #include <linux/lockdep.h>
+#include <linux/math64.h>
 #include <linux/completion.h>
+#include <linux/sched/mm.h>
 #include <linux/workqueue.h>
 #include <linux/bio.h>
 #include <linux/delay.h>
@@ -730,8 +732,7 @@ out:
 
 // init zlogswap
 
-#define DEVICE_NAME_LEN 64
-static char loop_device[DEVICE_NAME_LEN];
+#define DEVICE_NAME_LEN sizeof_field(struct zlogswap, backing_path)
 
 struct zlogswap_config global_settings = {
 	.flushing_complete_wq = NULL,
@@ -772,16 +773,31 @@ struct mem_cgroup **zlogswap_snapshot_memcgs(size_t *nr)
 	return snapshot;
 }
 
-/* Module lifetime: created before publishing any devices, destroyed after them. */
-int zlogswap_init_completion_wq(void)
+static struct workqueue_struct *zlogswap_read_wq;
+
+/* Create the queues before publishing devices and destroy them afterwards. */
+int zlogswap_init_workqueues(void)
 {
 	global_settings.flushing_complete_wq = alloc_workqueue(
 		"zlogswap_flush_complete", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	return global_settings.flushing_complete_wq ? 0 : -ENOMEM;
+	if (!global_settings.flushing_complete_wq)
+		return -ENOMEM;
+
+	zlogswap_read_wq = alloc_workqueue("zlogswap_read",
+					 WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!zlogswap_read_wq) {
+		zlogswap_destroy_workqueues();
+		return -ENOMEM;
+	}
+	return 0;
 }
 
-void zlogswap_destroy_completion_wq(void)
+void zlogswap_destroy_workqueues(void)
 {
+	if (zlogswap_read_wq) {
+		destroy_workqueue(zlogswap_read_wq);
+		zlogswap_read_wq = NULL;
+	}
 	if (global_settings.flushing_complete_wq) {
 		destroy_workqueue(global_settings.flushing_complete_wq);
 		global_settings.flushing_complete_wq = NULL;
@@ -1093,8 +1109,6 @@ void zlogswap_unbind(struct zram *zram)
 			log_warn("closing backend returned: %d\n", err);
 	}
 
-    memset(loop_device, 0, DEVICE_NAME_LEN);
-
 	log_info("backend unbound\n");
 }
 
@@ -1139,41 +1153,132 @@ out:
 ssize_t zlogswap_loop_device_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
-    struct zram *zram;
-    int err;
+	struct zram *zram = dev_to_zram(dev);
+	char path[DEVICE_NAME_LEN];
+	int err;
 
-    if (len > DEVICE_NAME_LEN - 1) {
-        log_err("buf %s len %lu is too long!\n", buf, len);
-        return -EINVAL;
-    }
+	if (!len || len >= sizeof(path))
+		return -EINVAL;
+	memcpy(path, buf, len);
+	path[len] = '\0';
+	if (path[len - 1] == '\n')
+		path[len - 1] = '\0';
 
-    memcpy(loop_device, buf, len);
-    if (len && loop_device[len-1] == '\n')
-        loop_device[len-1] = '\0';
-
-    zram = dev_to_zram(dev);
-    down_write(&zram->init_lock);
-    if (zram->disksize == 0) {
-        log_err("disksize is 0!\n");
-        err = -EINVAL;
-        goto out;
-    }
-
-    err = zlogswap_bind(zram, loop_device);
-
-out:
-    up_write(&zram->init_lock);
-    return err ? err : len;
+	down_write(&zram->init_lock);
+	if (!zram->disksize) {
+		err = -EINVAL;
+	} else {
+		err = zlogswap_bind(zram, path);
+		if (!err)
+			strscpy(zram->zlogswap->backing_path, path, sizeof(path));
+	}
+	up_write(&zram->init_lock);
+	return err ? err : len;
 }
 
 ssize_t zlogswap_loop_device_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-    int len;
+	struct zram *zram = dev_to_zram(dev);
+	ssize_t len;
 
-    len = sprintf(buf, "%s\n", loop_device);
+	down_read(&zram->init_lock);
+	len = sysfs_emit(buf, "%s\n", zram->zlogswap ? zram->zlogswap->backing_path : "");
+	up_read(&zram->init_lock);
+	return len;
+}
 
-    return len;
+static int zlogswap_emit_pages(char *buf, int at, const char *name, u64 pages)
+{
+	u64 bytes = pages << PAGE_SHIFT;
+
+	return sysfs_emit_at(buf, at, "%s_pages=%llu\n%s_mib=%llu.%03llu\n",
+			     name, pages, name, bytes >> 20,
+			     ((bytes & ((1ULL << 20) - 1)) * 1000) >> 20);
+}
+
+ssize_t zlogswap_show_show(struct device *dev,
+			   struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct mem_cgroup_zlogswap *owner;
+	struct zlogswap *zs;
+	u64 pool_pages = 0, total_pages = 0, same_pages = 0, legacy_pages = 0;
+	u64 ram_payload = 0, tracked_pages = 0, disk_pages = 0;
+	u64 disk_payload = 0, flushed_pages = 0, restored_pages = 0;
+	u64 accounted_pages, pool_object_pages;
+	u64 backend_bytes = 0, allocated_bytes, allocated_pct_x100;
+	unsigned int memcgs = 0;
+	int used_extents = 0, at;
+
+	down_read(&zram->init_lock);
+	zs = zram->zlogswap;
+	if (zram->disksize) {
+		pool_pages = zs_get_total_pages(zram->mem_pool);
+		total_pages = zram_stat_read(zram, NR_PAGE_STORED);
+		same_pages = zram_stat_read(zram, NR_SAME_PAGE);
+		ram_payload = zram_stat_read(zram, COMPRESSED_SIZE);
+#ifdef CONFIG_ZRAM_WRITEBACK
+		legacy_pages = zram_stat_read(zram, NR_BD_COUNT);
+#endif
+	}
+	if (zs) {
+		spin_lock(&zlogswap_memcg_lists_lock);
+		list_for_each_entry(owner, &zs->owners, backend_node) {
+			if (READ_ONCE(owner->dying))
+				continue;
+			tracked_pages += max_t(s64, 0, atomic64_read(&owner->zram_page_cnt));
+			memcgs++;
+		}
+		spin_unlock(&zlogswap_memcg_lists_lock);
+		used_extents = atomic_read(&zs->stored_exts);
+		backend_bytes = bdev_nr_bytes(zram->zlogswap_bdev);
+		disk_pages = atomic64_read(&zs->disk_pages);
+		disk_payload = atomic64_read(&zs->disk_payload_bytes);
+		flushed_pages = atomic64_read(&zs->flushed_pages_total);
+		restored_pages = atomic64_read(&zs->restored_pages_total);
+	}
+
+	/* Slot and backing-device counters can change during the snapshot. */
+	accounted_pages = same_pages + disk_pages + legacy_pages;
+	pool_object_pages = total_pages - min(total_pages, accounted_pages);
+	at = sysfs_emit(buf,
+		"device=%s\npage_size_bytes=%lu\ndisksize_bytes=%llu\n"
+		"backend_bound=%d\nloop_device=%s\nbackend_size_bytes=%lu\n"
+		"extent_size_bytes=%lu\nextents_total=%d\nextents_allocated=%d\n"
+		"extents_free=%d\ntracked_memcgs=%u\n",
+		zram->disk->disk_name, PAGE_SIZE, zram->disksize, !!zs,
+		zs ? zs->backing_path : "", zs ? zs->size : 0, EXTENT_SIZE,
+		zs ? zs->nr_exts : 0, used_extents,
+		zs ? zs->nr_exts - used_extents : 0, memcgs);
+	allocated_bytes = (u64)used_extents * EXTENT_SIZE;
+	allocated_pct_x100 = backend_bytes ?
+		div64_u64(allocated_bytes * 10000, backend_bytes) : 0;
+	at += sysfs_emit_at(buf, at,
+		"loop_device_size_mib=%llu.%03llu\n"
+		"extents_allocated_mib=%llu.%03llu\n"
+		"loop_device_allocated_pct=%llu.%02llu\n",
+		backend_bytes >> 20, ((backend_bytes & ((1ULL << 20) - 1)) * 1000) >> 20,
+		allocated_bytes >> 20, ((allocated_bytes & ((1ULL << 20) - 1)) * 1000) >> 20,
+		allocated_pct_x100 / 100, allocated_pct_x100 % 100);
+	at += sysfs_emit_at(buf, at,
+		"pool_used_bytes=%llu\npool_peak_bytes=%llu\npool_limit_bytes=%llu\n"
+		"ram_payload_bytes=%llu\nzram_stored_pages=%llu\nzram_same_pages=%llu\n"
+		"legacy_backing_allocated_pages=%llu\n"
+		"disk_payload_bytes=%llu\nextents_allocated_bytes=%llu\n",
+		pool_pages << PAGE_SHIFT,
+		(u64)atomic_long_read(&zram->max_used_pages) << PAGE_SHIFT,
+		(u64)zram->limit_pages << PAGE_SHIFT, ram_payload, total_pages,
+		same_pages, legacy_pages, disk_payload, allocated_bytes);
+	up_read(&zram->init_lock);
+
+	at += zlogswap_emit_pages(buf, at, "ram_pool_objects_estimated", pool_object_pages);
+	at += zlogswap_emit_pages(buf, at, "ram_tracked", tracked_pages);
+	at += zlogswap_emit_pages(buf, at, "disk_resident", disk_pages);
+	at += zlogswap_emit_pages(buf, at, "flushed_total", flushed_pages);
+	at += zlogswap_emit_pages(buf, at, "restored_total", restored_pages);
+	at += zswapd_emit_status(buf, at);
+	return at;
 }
 
 #define ZLOGSWAP_BATCH_OBJS 128
@@ -1216,6 +1321,8 @@ void zlogswap_untrack(struct zram *zram, u32 index)
 			atomic64_sub(size, &owner->zlogswap_stored_size);
 			atomic64_dec(&owner->zlogswap_page_cnt);
 		}
+		atomic64_sub(size, &zs->disk_payload_bytes);
+		atomic64_dec(&zs->disk_pages);
 		WARN_ON_ONCE(zlogswap_extent_del_obj(zram, mcg, ext_id));
 	} else if (owner) {
 		zlogswap_list_del(index, mcg_idx(zs, mcg->id.id), zs->obj_table);
@@ -1225,17 +1332,47 @@ void zlogswap_untrack(struct zram *zram, u32 index)
 	zram_set_memcg(zram, index, 0);
 }
 
-/* Contiguous zeroed buffer; bio pages may be split by the block layer. */
-static int zlogswap_extent_io(struct zram *zram, int ext_id,
-			      void *buffer, bool write)
+struct zlogswap_read_work {
+	struct work_struct work;
+	struct bio *bio;
+	int ret;
+};
+
+static void zlogswap_read_worker(struct work_struct *work)
+{
+	struct zlogswap_read_work *read =
+		container_of(work, struct zlogswap_read_work, work);
+	unsigned int noio_flags;
+
+	noio_flags = memalloc_noio_save();
+	read->ret = submit_bio_wait(read->bio);
+	memalloc_noio_restore(noio_flags);
+}
+
+static int zlogswap_submit_read_wait(struct bio *bio)
+{
+	struct zlogswap_read_work read = { .bio = bio };
+
+	if (!current->bio_list)
+		return submit_bio_wait(bio);
+
+	/* Nested BIOs are deferred until the outer ->submit_bio returns. */
+	INIT_WORK_ONSTACK(&read.work, zlogswap_read_worker);
+	queue_work(zlogswap_read_wq, &read.work);
+	flush_work(&read.work);
+	destroy_work_on_stack(&read.work);
+	return read.ret;
+}
+
+/* The block layer may split the BIO for this contiguous extent buffer. */
+static int zlogswap_read_extent_io(struct zram *zram, int ext_id, void *buffer)
 {
 	struct bio *bio;
 	unsigned int i;
 	int ret;
 
 	BUILD_BUG_ON(EXTENT_SIZE < PAGE_SIZE);
-	bio = bio_alloc(zram->zlogswap_bdev, EXTENT_PG_CNT,
-			(write ? REQ_OP_WRITE : REQ_OP_READ) | REQ_SYNC, GFP_NOIO);
+	bio = bio_alloc(zram->zlogswap_bdev, EXTENT_PG_CNT, REQ_OP_READ, GFP_NOIO);
 	if (!bio)
 		return -ENOMEM;
 	bio->bi_iter.bi_sector = (sector_t)ext_id << (EXTENT_SHIFT - 9);
@@ -1246,7 +1383,7 @@ static int zlogswap_extent_io(struct zram *zram, int ext_id,
 			return -EIO;
 		}
 	}
-	ret = submit_bio_wait(bio);
+	ret = zlogswap_submit_read_wait(bio);
 	bio_put(bio);
 	return ret;
 }
@@ -1302,6 +1439,9 @@ static int zlogswap_finish_flush_extent(struct zram *zram,
 			atomic64_dec(&owner->zram_page_cnt);
 			atomic64_add(objs[i].size, &owner->zlogswap_stored_size);
 			atomic64_inc(&owner->zlogswap_page_cnt);
+			atomic64_add(objs[i].size, &zs->disk_payload_bytes);
+			atomic64_inc(&zs->disk_pages);
+			atomic64_inc(&zs->flushed_pages_total);
 			__this_cpu_sub(zram->pcp_stats->items[COMPRESSED_SIZE], objs[i].size);
 			*written += objs[i].size;
 		}
@@ -1344,6 +1484,7 @@ static void zlogswap_flush_end_io(struct bio *bio)
 	struct zlogswap_flush_io *io = bio->bi_private;
 
 	io->error = blk_status_to_errno(bio->bi_status);
+	zswapd_try_wake();
 	queue_work(global_settings.flushing_complete_wq, &io->work);
 }
 
@@ -1632,6 +1773,44 @@ free_buffers:
 	return ret;
 }
 
+/* Caller holds a CSS reference to memcg. */
+int zlogswap_flush_memcg(struct mem_cgroup *memcg, unsigned long budget_bytes,
+			unsigned long *written_bytes)
+{
+	struct mem_cgroup_zlogswap *owner = MEMCGRP_ITEM_DATA(memcg);
+	struct zram *zram;
+	int ret;
+
+	*written_bytes = 0;
+	if (!owner || !budget_bytes)
+		return 0;
+
+	/* Detach clears owner->zram and waits for RCU readers. */
+	rcu_read_lock();
+	zram = READ_ONCE(owner->zram);
+	if (!zram) {
+		rcu_read_unlock();
+		return -ENODEV;
+	}
+	if (!down_read_trylock(&zram->init_lock)) {
+		rcu_read_unlock();
+		return -EAGAIN;
+	}
+	rcu_read_unlock();
+
+	if (!zram->zlogswap_bdev || READ_ONCE(owner->zram) != zram) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	mutex_lock(&owner->swap_lock);
+	ret = zlogswap_permemcg_reclaim(memcg, budget_bytes, written_bytes);
+	mutex_unlock(&owner->swap_lock);
+out:
+	up_read(&zram->init_lock);
+	return ret;
+}
+
 /* Caller owns ext_id; always releases ownership, including partial failures. */
 static int zlogswap_restore_owned_extent(struct zram *zram,
 		struct mem_cgroup *memcg, int ext_id, unsigned long *promoted)
@@ -1651,7 +1830,7 @@ static int zlogswap_restore_owned_extent(struct zram *zram,
 		ret = -ENOMEM;
 		goto finish;
 	}
-	ret = zlogswap_extent_io(zram, ext_id, buffer, false);
+	ret = zlogswap_read_extent_io(zram, ext_id, buffer);
 	if (ret)
 		goto release;
 	/* No new members can be added while we own this extent. */
@@ -1714,6 +1893,9 @@ static int zlogswap_restore_owned_extent(struct zram *zram,
 			zram_set_memcg(zram, i, 0);
 		if (owner)
 			spin_unlock(&owner->zram_init_lock);
+		atomic64_sub(size, &zs->disk_payload_bytes);
+		atomic64_dec(&zs->disk_pages);
+		atomic64_inc(&zs->restored_pages_total);
 		__this_cpu_add(zram->pcp_stats->items[COMPRESSED_SIZE], size);
 		if (promoted)
 			*promoted += size;
@@ -2109,6 +2291,7 @@ void zlogswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 	if (!owner->dying)
 		zlogswap_zram_lru_add(zram, index, memcg);
 	spin_unlock(&owner->zram_init_lock);
+	zswapd_try_wake();
 }
 
 /* Like hybridswap: detach RAM ownership, preserve disk rmap and live data. */
